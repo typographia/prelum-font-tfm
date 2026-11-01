@@ -8,9 +8,10 @@
 //!
 //! The numbers in a TFM are fix_words: a 12.20 fixed point number in
 //! design-size units, where the first byte is 0 for a positive value or 255
-//! for a negative one.  This module scales them by the design size, so a
-//! width is in scaled points at the design size, exactly as font_info holds
-//! it in TeX.  Scaling to an "at" size is the font layer's job.
+//! for a negative one.  The parser keeps them raw and scales them on demand
+//! with the same staged arithmetic TeX uses (store_scaled, tex.web:11124), so
+//! a width is the scaled point value font_info would hold, not an
+//! approximation of it.
 //!
 //! Nothing here panics on a malformed file: every read is checked and every
 //! failure is a TfmError.
@@ -81,7 +82,7 @@ pub enum Tag {
     Extensible,
 }
 
-/// One character's metrics, scaled by the design size.
+/// One character's metrics, scaled to the size the font is used at.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct CharInfo {
     pub width: i32,
@@ -129,18 +130,27 @@ impl LigKern {
 }
 
 /// A parsed TFM file.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Tfm {
     checksum: u32,
     design_size: i32,
+    /// The size the metrics are expressed at: the design size, or the at size.
+    size: i32,
     coding_scheme: Vec<u8>,
     family: Vec<u8>,
     first_char: u16,
     last_char: u16,
-    char_info: Vec<CharInfo>,
+    /// The four bytes of each character's char_info word.
+    info: Vec<[u8; 4]>,
+    /// Raw fix_words, as stored in the file.
+    width: Vec<i32>,
+    height: Vec<i32>,
+    depth: Vec<i32>,
+    italic: Vec<i32>,
     lig_kern: Vec<LigKern>,
     kern: Vec<i32>,
     extensible: Vec<[u8; 4]>,
+    /// Raw fix_words, except the first (the slant), which is a 16.16 number.
     params: Vec<i32>,
 }
 
@@ -156,19 +166,37 @@ fn half(bytes: &[u8], at: usize) -> Result<u16, TfmError> {
     Ok(u16::from_be_bytes([slice[0], slice[1]]))
 }
 
-/// A fix_word in 12.20 form, scaled by the design size.
-///
-/// The first byte must be 0 or 255 (tex.web:11124); the result is the value
-/// in scaled points at the design size, truncated towards zero as Pascal's
-/// division does.
-fn fix_word(bytes: &[u8], at: usize, design_size: i32) -> Result<i32, TfmError> {
+/// A fix_word, checked and kept raw.
+fn raw_fix(bytes: &[u8], at: usize) -> Result<i32, TfmError> {
     let raw = word(bytes, at)?;
     let first = (raw >> 24) as u8;
     if first != 0 && first != 255 {
         return Err(TfmError::BadFixWord);
     }
-    let value = raw as i32;
-    Ok(((i64::from(value) * i64::from(design_size)) / (1 << 20)) as i32)
+    Ok(raw as i32)
+}
+
+/// store_scaled (tex.web:11124): a fix_word times the size, in scaled points.
+///
+/// The staged division is not a simplification of the exact product: TeX
+/// divides by 256 twice and then by beta, and each division truncates, so a
+/// direct multiply would be a scaled point or two off.  Portability of the
+/// metric values depends on this exact form.
+fn scale(raw: i32, size: i32) -> i32 {
+    let a = (raw >> 24) as u8;
+    let b = i64::from((raw >> 16) & 0xff);
+    let c = i64::from((raw >> 8) & 0xff);
+    let d = i64::from(raw & 0xff);
+    let mut alpha: i64 = 16;
+    let mut z = i64::from(size);
+    while z >= (1 << 30) {
+        z /= 2;
+        alpha *= 2;
+    }
+    let beta = 256 / alpha;
+    let sw = (((d * z) / 256 + c * z) / 256 + b * z) / beta;
+    let value = if a == 0 { sw } else { sw - alpha * z };
+    value as i32
 }
 
 /// A length-prefixed string in the header, padded with zeros.
@@ -240,12 +268,9 @@ impl Tfm {
         };
 
         let char_at = header + lh * 4;
-        let mut at = char_at;
-
-        let mut char_info = Vec::with_capacity(chars);
-        for _ in 0..chars {
-            let raw = word(bytes, at)?;
-            at += 4;
+        let mut info = Vec::with_capacity(chars);
+        for i in 0..chars {
+            let raw = word(bytes, char_at + i * 4)?;
             let a = (raw >> 24) as u8;
             let b = (raw >> 16) as u8;
             let c = (raw >> 8) as u8;
@@ -260,60 +285,46 @@ impl Tfm {
                 return Err(TfmError::BadMetricIndex);
             }
             // no_tag=0, lig_tag=1, list_tag=2, ext_tag=3 (tex.web:10576).
-            let tag = match c & 3 {
-                0 => Tag::None,
-                1 => Tag::Ligature,
-                2 => Tag::List,
-                _ => Tag::Extensible,
-            };
-            if tag == Tag::Ligature && usize::from(d) >= nl {
+            let tag = c & 3;
+            if tag == 1 && usize::from(d) >= nl {
                 return Err(TfmError::BadLigKern);
             }
-            if tag == Tag::Extensible && usize::from(d) >= ne {
+            if tag == 3 && usize::from(d) >= ne {
                 return Err(TfmError::BadExtensible);
             }
-            char_info.push(CharInfo {
-                width: 0,
-                height: 0,
-                depth: 0,
-                italic: 0,
-                tag,
-                remainder: d,
-            });
+            info.push([a, b, c, d]);
         }
 
-        let width_at = at;
-        at += nw * 4;
-        let height_at = at;
-        at += nh * 4;
-        let depth_at = at;
-        at += nd * 4;
-        let italic_at = at;
-        at += ni * 4;
-        let lig_kern_at = at;
-        at += nl * 4;
-        let kern_at = at;
-        at += nk * 4;
-        let extensible_at = at;
-        at += ne * 4;
-        let param_at = at;
+        let width_at = char_at + chars * 4;
+        let height_at = width_at + nw * 4;
+        let depth_at = height_at + nh * 4;
+        let italic_at = depth_at + nd * 4;
+        let lig_kern_at = italic_at + ni * 4;
+        let kern_at = lig_kern_at + nl * 4;
+        let extensible_at = kern_at + nk * 4;
+        let param_at = extensible_at + ne * 4;
 
-        // Fill the metrics now that the arrays have an address.
-        for (i, info) in char_info.iter_mut().enumerate() {
-            let raw = word(bytes, char_at + i * 4)?;
-            let a = usize::from((raw >> 24) as u8);
-            let b = (raw >> 16) as u8;
-            let c = (raw >> 8) as u8;
-            info.width = fix_word(bytes, width_at + a * 4, design_size)?;
-            info.height = fix_word(bytes, height_at + usize::from(b >> 4) * 4, design_size)?;
-            info.depth = fix_word(bytes, depth_at + usize::from(b & 0x0f) * 4, design_size)?;
-            info.italic = fix_word(bytes, italic_at + usize::from(c >> 2) * 4, design_size)?;
+        let mut width = Vec::with_capacity(nw);
+        let mut height = Vec::with_capacity(nh);
+        let mut depth = Vec::with_capacity(nd);
+        let mut italic = Vec::with_capacity(ni);
+        for i in 0..nw {
+            width.push(raw_fix(bytes, width_at + i * 4)?);
+        }
+        for i in 0..nh {
+            height.push(raw_fix(bytes, height_at + i * 4)?);
+        }
+        for i in 0..nd {
+            depth.push(raw_fix(bytes, depth_at + i * 4)?);
+        }
+        for i in 0..ni {
+            italic.push(raw_fix(bytes, italic_at + i * 4)?);
         }
 
         // width[0], height[0], depth[0] and italic[0] are zero, so a
         // character with no metrics can point at them (tex.web:11142).
         for at in [width_at, height_at, depth_at, italic_at] {
-            if fix_word(bytes, at, design_size)? != 0 {
+            if scale(raw_fix(bytes, at)?, design_size) != 0 {
                 return Err(TfmError::NonZeroOrigin);
             }
         }
@@ -325,7 +336,7 @@ impl Tfm {
         }
         let mut kern = Vec::with_capacity(nk);
         for i in 0..nk {
-            kern.push(fix_word(bytes, kern_at + i * 4, design_size)?);
+            kern.push(raw_fix(bytes, kern_at + i * 4)?);
         }
         let mut extensible = Vec::with_capacity(ne);
         for i in 0..ne {
@@ -337,10 +348,9 @@ impl Tfm {
         let mut params = Vec::with_capacity(np.max(7));
         for i in 0..np {
             if i == 0 {
-                let raw = word(bytes, param_at)?;
-                params.push((raw as i32) >> 4);
+                params.push((word(bytes, param_at)? as i32) >> 4);
             } else {
-                params.push(fix_word(bytes, param_at + i * 4, design_size)?);
+                params.push(raw_fix(bytes, param_at + i * 4)?);
             }
         }
         // TeX always has seven parameters (tex.web:11021).
@@ -351,11 +361,16 @@ impl Tfm {
         Ok(Self {
             checksum,
             design_size,
+            size: design_size,
             coding_scheme,
             family,
             first_char: bc,
             last_char: ec,
-            char_info,
+            info,
+            width,
+            height,
+            depth,
+            italic,
             lig_kern,
             kern,
             extensible,
@@ -373,6 +388,28 @@ impl Tfm {
     #[must_use]
     pub fn design_size(&self) -> i32 {
         self.design_size
+    }
+
+    /// The size the metrics are currently expressed at.
+    #[must_use]
+    pub fn size(&self) -> i32 {
+        self.size
+    }
+
+    /// The same font used at another size: every metric is recomputed with
+    /// store_scaled at that size (tex.web:11097).
+    #[must_use]
+    pub fn at(&self, size: i32) -> Self {
+        let mut copy = self.clone();
+        copy.size = size;
+        copy
+    }
+
+    /// The same font scaled by a thousandth ratio, as "scaled n" means.
+    #[must_use]
+    pub fn scaled(&self, thousandths: i32) -> Self {
+        let size = ((i64::from(self.design_size) * i64::from(thousandths)) / 1000) as i32;
+        self.at(size)
     }
 
     /// The coding scheme, as stored in the header.
@@ -405,9 +442,25 @@ impl Tfm {
         if code < self.first_char || code > self.last_char {
             return None;
         }
-        self.char_info
-            .get(usize::from(code - self.first_char))
-            .copied()
+        let raw = *self.info.get(usize::from(code - self.first_char))?;
+        let a = usize::from(raw[0]);
+        let b = raw[1];
+        let c = raw[2];
+        let d = raw[3];
+        let tag = match c & 3 {
+            0 => Tag::None,
+            1 => Tag::Ligature,
+            2 => Tag::List,
+            _ => Tag::Extensible,
+        };
+        Some(CharInfo {
+            width: scale(*self.width.get(a)?, self.size),
+            height: scale(*self.height.get(usize::from(b >> 4))?, self.size),
+            depth: scale(*self.depth.get(usize::from(b & 0x0f))?, self.size),
+            italic: scale(*self.italic.get(usize::from(c >> 2))?, self.size),
+            tag,
+            remainder: d,
+        })
     }
 
     /// The ligature and kern program.
@@ -416,10 +469,10 @@ impl Tfm {
         &self.lig_kern
     }
 
-    /// The kern values the program indexes.
+    /// The kern values the program indexes, at the current size.
     #[must_use]
-    pub fn kerns(&self) -> &[i32] {
-        &self.kern
+    pub fn kerns(&self) -> Vec<i32> {
+        self.kern.iter().map(|k| scale(*k, self.size)).collect()
     }
 
     /// The extensible recipes, four bytes each.
@@ -428,15 +481,18 @@ impl Tfm {
         &self.extensible
     }
 
-    /// One font parameter, scaled by the design size; the first is the slant.
+    /// One font parameter at the current size; the first is the slant.
     #[must_use]
     pub fn param(&self, i: usize) -> Option<i32> {
-        self.params.get(i).copied()
+        let raw = *self.params.get(i)?;
+        Some(if i == 0 { raw } else { scale(raw, self.size) })
     }
 
-    /// All font parameters, padded to seven.
+    /// All font parameters at the current size, padded to seven.
     #[must_use]
-    pub fn params(&self) -> &[i32] {
-        &self.params
+    pub fn params(&self) -> Vec<i32> {
+        (0..self.params.len())
+            .map(|i| self.param(i).unwrap_or(0))
+            .collect()
     }
 }
