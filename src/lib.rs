@@ -18,6 +18,10 @@
 
 use core::fmt;
 
+pub mod word;
+
+pub use word::{set_word, Piece};
+
 /// 2^16 scaled points per point (unity, tex.web:2177).
 pub const UNITY: i32 = 65_536;
 
