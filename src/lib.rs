@@ -209,6 +209,17 @@ fn string_field(bytes: &[u8], at: usize, width: usize) -> Result<Vec<u8>, TfmErr
     Ok(field[1..=len].to_vec())
 }
 
+/// The inverse of `string_field»: a length byte and that many characters,
+/// with the rest of the field left as it was.
+fn put_string(field: &mut [u8], at: usize, width: usize, s: &[u8]) {
+    let slot = field
+        .get_mut(at..at + width)
+        .expect("the header has room for a string field");
+    let len = s.len().min(width - 1);
+    slot[0] = u8::try_from(len).expect("a field is at most 255 bytes");
+    slot[1..=len].copy_from_slice(&s[..len]);
+}
+
 impl Tfm {
     /// Parse a TFM file.
     pub fn parse(bytes: &[u8]) -> Result<Self, TfmError> {
@@ -376,6 +387,101 @@ impl Tfm {
             extensible,
             params,
         })
+    }
+
+    /// The bytes of a TFM file that parses back to this table.
+    ///
+    /// The format file carries a font as a TFM image plus the size it is used
+    /// at, rather than inventing a second encoding for a metric table that
+    /// already has one.  Everything the parser keeps is raw, so this is the
+    /// inverse of `parse» up to the four padding bits of the design size and
+    /// the zero padding of a header the parser never reads.
+    #[must_use]
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let nw = self.width.len();
+        let nh = self.height.len();
+        let nd = self.depth.len();
+        let ni = self.italic.len();
+        let nl = self.lig_kern.len();
+        let nk = self.kern.len();
+        let ne = self.extensible.len();
+        let np = self.params.len();
+        let chars = self.info.len();
+        // The coding scheme field is 40 bytes at word 8 and the family field
+        // 20 bytes at word 12 (tex.web:11028); a header shorter than that has
+        // no room for them and the parser ignores both.
+        let mut lh = 2;
+        if !self.coding_scheme.is_empty() {
+            lh = 12;
+        }
+        if !self.family.is_empty() {
+            lh = 18;
+        }
+        let lf = 6 + lh + chars + nw + nh + nd + ni + nl + nk + ne + np;
+
+        let mut out = Vec::with_capacity(lf * 4);
+        let half = |v: usize| u16::try_from(v).expect("a TFM that parsed fits in the header");
+        for v in [
+            lf,
+            lh,
+            usize::from(self.first_char),
+            usize::from(self.last_char),
+            nw,
+            nh,
+            nd,
+            ni,
+            nl,
+            nk,
+            ne,
+            np,
+        ] {
+            out.extend_from_slice(&half(v).to_be_bytes());
+        }
+        out.extend_from_slice(&self.checksum.to_be_bytes());
+        out.extend_from_slice(&((self.design_size as u32) << 4).to_be_bytes());
+
+        let mut pool = vec![0u8; lh * 4 - 8];
+        if !self.coding_scheme.is_empty() {
+            put_string(&mut pool, 0, 40, &self.coding_scheme);
+        }
+        if !self.family.is_empty() {
+            put_string(&mut pool, 40, 20, &self.family);
+        }
+        out.extend_from_slice(&pool);
+
+        for word in &self.info {
+            out.extend_from_slice(word);
+        }
+        for v in &self.width {
+            out.extend_from_slice(&(*v as u32).to_be_bytes());
+        }
+        for v in &self.height {
+            out.extend_from_slice(&(*v as u32).to_be_bytes());
+        }
+        for v in &self.depth {
+            out.extend_from_slice(&(*v as u32).to_be_bytes());
+        }
+        for v in &self.italic {
+            out.extend_from_slice(&(*v as u32).to_be_bytes());
+        }
+        for k in &self.lig_kern {
+            out.extend_from_slice(&k.0);
+        }
+        for v in &self.kern {
+            out.extend_from_slice(&(*v as u32).to_be_bytes());
+        }
+        for e in &self.extensible {
+            out.extend_from_slice(e);
+        }
+        // The first parameter is a 16.16 number, not a fix_word; the rest are
+        // stored the way the file has them (tex.web:11193).
+        if let Some((first, rest)) = self.params.split_first() {
+            out.extend_from_slice(&((*first as u32) << 4).to_be_bytes());
+            for v in rest {
+                out.extend_from_slice(&(*v as u32).to_be_bytes());
+            }
+        }
+        out
     }
 
     /// The checksum the font declared, for comparing a TFM with a PL file.

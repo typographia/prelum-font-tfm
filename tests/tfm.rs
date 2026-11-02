@@ -200,3 +200,28 @@ fn rule_failure_the_first_metric_is_zero_1() {
     put32(&mut b, 104, 0x0010_0000);
     assert_eq!(Tfm::parse(&b).err(), Some(TfmError::NonZeroOrigin));
 }
+
+// ---------------------------------------------------------------- writing
+
+#[test]
+fn a_table_writes_a_file_that_parses_back_to_itself() {
+    let Some(bytes) = cmr10() else { return };
+    let tfm = Tfm::parse(&bytes).expect("cmr10");
+    let written = tfm.to_bytes();
+    assert_eq!(Tfm::parse(&written).expect("written"), tfm);
+    // The header is rebuilt, but its unused padding is not: cmr10 leaves a
+    // non-zero byte in the tail of the family field, and that byte is not part
+    // of the table.
+    assert_eq!(written.len(), bytes.len());
+}
+
+#[test]
+fn a_short_header_keeps_the_coding_scheme() {
+    // tiny() has no header strings, so the writer emits the two-word header.
+    let tfm = Tfm::parse(&tiny()).expect("valid");
+    assert!(tfm.coding_scheme().is_empty());
+    let written = tfm.to_bytes();
+    let back = Tfm::parse(&written).expect("written");
+    assert_eq!(back, tfm);
+    assert_eq!(back.params().len(), 7);
+}
