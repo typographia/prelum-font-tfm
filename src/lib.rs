@@ -569,6 +569,46 @@ impl Tfm {
         })
     }
 
+    /// The font's boundary character and where its ligature program starts
+    /// (tex.web:11211).  Both are read from entries whose skip byte is 255:
+    /// the character from the first one, the address from the last.
+    #[must_use]
+    pub fn boundary(&self) -> Option<(usize, u32)> {
+        // read_font_info keeps the last such entry, so a font that repeats the
+        // marker has its program at the final address (tex.web:11178).
+        let bchar = self.lig_kern.first().filter(|i| i.0[0] == 255)?;
+        let label = self
+            .lig_kern
+            .iter()
+            .rev()
+            .find(|i| i.0[0] == 255)
+            .map(|i| 256 * usize::from(i.0[2]) + usize::from(i.0[3]))?;
+        Some((label, u32::from(bchar.next())))
+    }
+
+    /// Where a character's ligature/kern program starts, as an index into
+    /// lig_kern, or None when the character has no program (lig_kern_start,
+    /// tex.web:10872).
+    ///
+    /// The start is the remainder byte of the character information.  A
+    /// program longer than 256 instructions begins with a restart instruction,
+    /// which the loop follows.
+    #[must_use]
+    pub fn lig_kern_start(&self, code: u16) -> Option<usize> {
+        let at = usize::from(code.checked_sub(self.first_char)?);
+        let raw = self.info.get(at)?;
+        if raw[2] & 3 != 1 {
+            return None;
+        }
+        Some(usize::from(raw[3]))
+    }
+
+    /// One kern of the program, at the size the font is used at.
+    #[must_use]
+    pub fn kern(&self, i: usize) -> Option<i32> {
+        self.kern.get(i).map(|k| scale(*k, self.size))
+    }
+
     /// The ligature and kern program.
     #[must_use]
     pub fn lig_kern(&self) -> &[LigKern] {
