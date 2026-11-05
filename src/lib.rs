@@ -18,8 +18,12 @@
 
 use core::fmt;
 
+pub mod encoding;
+pub mod map;
 pub mod word;
 
+pub use encoding::Encoding;
+pub use map::{Entry, Map};
 pub use word::{set_word, Piece};
 
 /// 2^16 scaled points per point (unity, tex.web:2177).
