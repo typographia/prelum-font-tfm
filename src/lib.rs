@@ -15,6 +15,12 @@
 //!
 //! Nothing here panics on a malformed file: every read is checked and every
 //! failure is a TfmError.
+//!
+//! Beside the metric, the crate reads what a driver needs to find a program:
+//! the map (`map`), the encoding files (`encoding`), and the virtual fonts
+//! (`vf`) whose characters are drawn by another font.
+
+pub mod vf;
 
 use core::fmt;
 
