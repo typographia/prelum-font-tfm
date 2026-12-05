@@ -556,6 +556,24 @@ impl Tfm {
         self.last_char
     }
 
+    /// Whether the font has `code`.
+    ///
+    /// TeX's test is `b0>min_quarterword` (tex.web:10837): the *width index*
+    /// of the character's word must be nonzero.  A word whose width index is
+    /// zero is the null character, however much else it holds -- trip's font
+    /// is a font with holes in it on purpose.  `char_info` still answers
+    /// with the metrics of such a word, because a width of zero is also a
+    /// real thing for a font's origin entry.
+    #[must_use]
+    pub fn char_exists(&self, code: u16) -> bool {
+        if code < self.first_char || code > self.last_char {
+            return false;
+        }
+        self.info
+            .get(usize::from(code - self.first_char))
+            .is_some_and(|raw| raw[0] > 0)
+    }
+
     /// The metrics of one character, if the file has an entry for it.
     #[must_use]
     pub fn char_info(&self, code: u16) -> Option<CharInfo> {

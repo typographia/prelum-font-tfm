@@ -217,7 +217,13 @@ fn emit(out: &mut Vec<Piece>, tfm: &Tfm, ch: Option<u32>, components: &[u8], bou
     let Some(ch) = ch else {
         return;
     };
-    let Some(info) = u16::try_from(ch).ok().and_then(|c| tfm.char_info(c)) else {
+    // A character the font does not have is `char_warning`'s business, and
+    // `char_exists` is what says so (tex.web:10837).
+    let Some(info) = u16::try_from(ch)
+        .ok()
+        .filter(|&c| tfm.char_exists(c))
+        .and_then(|c| tfm.char_info(c))
+    else {
         out.push(Piece::Missing(ch));
         return;
     };
