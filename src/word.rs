@@ -106,7 +106,7 @@ pub fn set_word(tfm: &Tfm, chars: &[u32], start_at_boundary: bool) -> Vec<Piece>
         };
         match step {
             Step::Stop => {
-                emit(&mut out, tfm, cur_l, &l_comp, boundaries(lft_hit, false));
+                emit(&mut out, tfm, cur_l, &l_comp, boundaries(lft_hit, false), false);
                 if at_end {
                     break;
                 }
@@ -117,7 +117,7 @@ pub fn set_word(tfm: &Tfm, chars: &[u32], start_at_boundary: bool) -> Vec<Piece>
                 r_comp = components_of(cur_r, at_end);
             }
             Step::Kern(width) => {
-                emit(&mut out, tfm, cur_l, &l_comp, boundaries(lft_hit, false));
+                emit(&mut out, tfm, cur_l, &l_comp, boundaries(lft_hit, false), false);
                 out.push(Piece::Kern(width));
                 if at_end {
                     break;
@@ -132,20 +132,24 @@ pub fn set_word(tfm: &Tfm, chars: &[u32], start_at_boundary: bool) -> Vec<Piece>
                 if at_end {
                     // The right boundary was consumed too: the ligature is
                     // the last character of the word (tex.web:20301).
-                    emit(&mut out, tfm, Some(ch), &l_comp, boundaries(lft_hit, true));
+                    emit(&mut out, tfm, Some(ch), &l_comp, boundaries(lft_hit, true), true);
                     break;
                 }
-                // The right character becomes part of the ligature.
-                l_comp.append(&mut r_comp);
+                // The right character becomes part of the ligature -- unless
+                // the left side is the boundary, which is not a component
+                // (\oundary+q -> q' keeps an empty list).
+                if cur_l.is_some() {
+                    l_comp.append(&mut r_comp);
+                }
                 cur_l = Some(ch);
                 if pass > 0 {
                     // The ligature is packed now, and the characters that
                     // follow it are passed over (tex.web:20291).
-                    emit(&mut out, tfm, cur_l, &l_comp, boundaries(lft_hit, false));
+                    emit(&mut out, tfm, cur_l, &l_comp, boundaries(lft_hit, false), true);
                     lft_hit = false;
                     let mut n = pass;
                     while n > 0 && !at_end {
-                        emit(&mut out, tfm, cur_r, &r_comp, 0);
+                        emit(&mut out, tfm, cur_r, &r_comp, 0, false);
                         (cur_r, at_end) = lookahead(chars, &mut at, bchar);
                         r_comp = components_of(cur_r, at_end);
                         n -= 1;
@@ -166,11 +170,11 @@ pub fn set_word(tfm: &Tfm, chars: &[u32], start_at_boundary: bool) -> Vec<Piece>
                 cur_r = Some(ch);
                 r_comp = vec![ch as u8];
                 if pass > 0 {
-                    emit(&mut out, tfm, cur_l, &l_comp, boundaries(lft_hit, false));
+                    emit(&mut out, tfm, cur_l, &l_comp, boundaries(lft_hit, false), true);
                     lft_hit = false;
                     let mut n = pass;
                     while n > 0 && !at_end {
-                        emit(&mut out, tfm, cur_r, &r_comp, 0);
+                        emit(&mut out, tfm, cur_r, &r_comp, 0, false);
                         (cur_r, at_end) = lookahead(chars, &mut at, bchar);
                         r_comp = components_of(cur_r, at_end);
                         n -= 1;
@@ -213,7 +217,19 @@ fn boundaries(left: bool, right: bool) -> u8 {
 }
 
 /// Append one character, as a glyph or as a ligature with its components.
-fn emit(out: &mut Vec<Piece>, tfm: &Tfm, ch: Option<u32>, components: &[u8], boundaries: u8) {
+///
+/// `ligature` is TeX's `ligature_present` (tex.web:20290): a ligature is a
+/// ligature node even when it replaced a single character with the boundary
+/// (u + boundary -> r keeps the one component `u`), so the count of
+/// components does not decide it.
+fn emit(
+    out: &mut Vec<Piece>,
+    tfm: &Tfm,
+    ch: Option<u32>,
+    components: &[u8],
+    boundaries: u8,
+    ligature: bool,
+) {
     let Some(ch) = ch else {
         return;
     };
@@ -227,7 +243,7 @@ fn emit(out: &mut Vec<Piece>, tfm: &Tfm, ch: Option<u32>, components: &[u8], bou
         out.push(Piece::Missing(ch));
         return;
     };
-    if components.len() > 1 {
+    if ligature {
         out.push(Piece::Ligature {
             ch,
             info,

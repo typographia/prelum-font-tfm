@@ -166,6 +166,10 @@ pub struct Tfm {
     extensible: Vec<[u8; 4]>,
     /// Raw fix_words, except the first (the slant), which is a 16.16 number.
     params: Vec<i32>,
+    /// Extra width added to every character, in scaled points: pdfTeX's
+    /// `\letterspacefont` widens each character's width by the same amount
+    /// (pdftex.web:17724).  Zero for every table read from a file.
+    width_delta: i32,
 }
 
 /// A four-byte word, read big-endian.
@@ -400,6 +404,7 @@ impl Tfm {
             kern,
             extensible,
             params,
+            width_delta: 0,
         })
     }
 
@@ -532,6 +537,24 @@ impl Tfm {
         self.at(size)
     }
 
+    /// A copy whose every character is `delta` scaled points wider, the
+    /// `\letterspacefont` table (pdftex.web:17724-17745).  With `no_lig`
+    /// the ligature tags are cleared too, as `set_no_ligatures` does
+    /// (pdftex.web:17698-17708).
+    #[must_use]
+    pub fn letterspaced(&self, delta: i32, no_lig: bool) -> Self {
+        let mut copy = self.clone();
+        copy.width_delta = delta;
+        if no_lig {
+            for raw in &mut copy.info {
+                if raw[2] & 3 == 1 {
+                    raw[2] &= !3;
+                }
+            }
+        }
+        copy
+    }
+
     /// The coding scheme, as stored in the header.
     #[must_use]
     pub fn coding_scheme(&self) -> &[u8] {
@@ -592,7 +615,7 @@ impl Tfm {
             _ => Tag::Extensible,
         };
         Some(CharInfo {
-            width: scale(*self.width.get(a)?, self.size),
+            width: scale(*self.width.get(a)?, self.size).saturating_add(self.width_delta),
             height: scale(*self.height.get(usize::from(b >> 4))?, self.size),
             depth: scale(*self.depth.get(usize::from(b & 0x0f))?, self.size),
             italic: scale(*self.italic.get(usize::from(c >> 2))?, self.size),
