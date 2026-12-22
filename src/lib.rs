@@ -23,6 +23,7 @@
 pub mod vf;
 
 use core::fmt;
+use std::sync::Arc;
 
 pub mod encoding;
 pub mod map;
@@ -144,12 +145,56 @@ impl LigKern {
 }
 
 /// A parsed TFM file.
+///
+/// The metric tables never change after parsing, so every size and
+/// letterspace copy shares them; only the size overlay is copied.  This keeps
+/// `FontMetrics` clones in the expander cheap.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Tfm {
-    checksum: u32,
-    design_size: i32,
+    tables: Arc<Tables>,
+    /// Pre-scaled metrics for the current size; `at` builds one and every
+    /// clone shares it, keeping per-glyph metric reads free of store_scaled.
+    scaled: Arc<ScaledMetrics>,
     /// The size the metrics are expressed at: the design size, or the at size.
     size: i32,
+    /// Extra width added to every character, in scaled points: pdfTeX's
+    /// `\letterspacefont` widens each character's width by the same amount
+    /// (pdftex.web:17724).  Zero for every table read from a file.
+    width_delta: i32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ScaledMetrics {
+    width: Vec<i32>,
+    height: Vec<i32>,
+    depth: Vec<i32>,
+    italic: Vec<i32>,
+    kern: Vec<i32>,
+    params: Vec<i32>,
+}
+
+impl ScaledMetrics {
+    fn new(tables: &Tables, size: i32) -> Self {
+        Self {
+            width: tables.width.iter().map(|v| scale(*v, size)).collect(),
+            height: tables.height.iter().map(|v| scale(*v, size)).collect(),
+            depth: tables.depth.iter().map(|v| scale(*v, size)).collect(),
+            italic: tables.italic.iter().map(|v| scale(*v, size)).collect(),
+            kern: tables.kern.iter().map(|v| scale(*v, size)).collect(),
+            params: tables
+                .params
+                .iter()
+                .enumerate()
+                .map(|(i, raw)| if i == 0 { *raw } else { scale(*raw, size) })
+                .collect(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Tables {
+    checksum: u32,
+    design_size: i32,
     coding_scheme: Vec<u8>,
     family: Vec<u8>,
     first_char: u16,
@@ -166,10 +211,6 @@ pub struct Tfm {
     extensible: Vec<[u8; 4]>,
     /// Raw fix_words, except the first (the slant), which is a 16.16 number.
     params: Vec<i32>,
-    /// Extra width added to every character, in scaled points: pdfTeX's
-    /// `\letterspacefont` widens each character's width by the same amount
-    /// (pdftex.web:17724).  Zero for every table read from a file.
-    width_delta: i32,
 }
 
 /// A four-byte word, read big-endian.
@@ -387,10 +428,9 @@ impl Tfm {
             params.push(0);
         }
 
-        Ok(Self {
+        let tables = Arc::new(Tables {
             checksum,
             design_size,
-            size: design_size,
             coding_scheme,
             family,
             first_char: bc,
@@ -404,6 +444,12 @@ impl Tfm {
             kern,
             extensible,
             params,
+        });
+        let scaled = Arc::new(ScaledMetrics::new(&tables, design_size));
+        Ok(Self {
+            tables,
+            scaled,
+            size: design_size,
             width_delta: 0,
         })
     }
@@ -417,23 +463,24 @@ impl Tfm {
     /// the zero padding of a header the parser never reads.
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
-        let nw = self.width.len();
-        let nh = self.height.len();
-        let nd = self.depth.len();
-        let ni = self.italic.len();
-        let nl = self.lig_kern.len();
-        let nk = self.kern.len();
-        let ne = self.extensible.len();
-        let np = self.params.len();
-        let chars = self.info.len();
+        let t = &*self.tables;
+        let nw = t.width.len();
+        let nh = t.height.len();
+        let nd = t.depth.len();
+        let ni = t.italic.len();
+        let nl = t.lig_kern.len();
+        let nk = t.kern.len();
+        let ne = t.extensible.len();
+        let np = t.params.len();
+        let chars = t.info.len();
         // The coding scheme field is 40 bytes at word 8 and the family field
         // 20 bytes at word 12 (tex.web:11028); a header shorter than that has
         // no room for them and the parser ignores both.
         let mut lh = 2;
-        if !self.coding_scheme.is_empty() {
+        if !t.coding_scheme.is_empty() {
             lh = 12;
         }
-        if !self.family.is_empty() {
+        if !t.family.is_empty() {
             lh = 18;
         }
         let lf = 6 + lh + chars + nw + nh + nd + ni + nl + nk + ne + np;
@@ -443,8 +490,8 @@ impl Tfm {
         for v in [
             lf,
             lh,
-            usize::from(self.first_char),
-            usize::from(self.last_char),
+            usize::from(t.first_char),
+            usize::from(t.last_char),
             nw,
             nh,
             nd,
@@ -456,45 +503,45 @@ impl Tfm {
         ] {
             out.extend_from_slice(&half(v).to_be_bytes());
         }
-        out.extend_from_slice(&self.checksum.to_be_bytes());
-        out.extend_from_slice(&((self.design_size as u32) << 4).to_be_bytes());
+        out.extend_from_slice(&t.checksum.to_be_bytes());
+        out.extend_from_slice(&((t.design_size as u32) << 4).to_be_bytes());
 
         let mut pool = vec![0u8; lh * 4 - 8];
-        if !self.coding_scheme.is_empty() {
-            put_string(&mut pool, 0, 40, &self.coding_scheme);
+        if !t.coding_scheme.is_empty() {
+            put_string(&mut pool, 0, 40, &t.coding_scheme);
         }
-        if !self.family.is_empty() {
-            put_string(&mut pool, 40, 20, &self.family);
+        if !t.family.is_empty() {
+            put_string(&mut pool, 40, 20, &t.family);
         }
         out.extend_from_slice(&pool);
 
-        for word in &self.info {
+        for word in &t.info {
             out.extend_from_slice(word);
         }
-        for v in &self.width {
+        for v in &t.width {
             out.extend_from_slice(&(*v as u32).to_be_bytes());
         }
-        for v in &self.height {
+        for v in &t.height {
             out.extend_from_slice(&(*v as u32).to_be_bytes());
         }
-        for v in &self.depth {
+        for v in &t.depth {
             out.extend_from_slice(&(*v as u32).to_be_bytes());
         }
-        for v in &self.italic {
+        for v in &t.italic {
             out.extend_from_slice(&(*v as u32).to_be_bytes());
         }
-        for k in &self.lig_kern {
+        for k in &t.lig_kern {
             out.extend_from_slice(&k.0);
         }
-        for v in &self.kern {
+        for v in &t.kern {
             out.extend_from_slice(&(*v as u32).to_be_bytes());
         }
-        for e in &self.extensible {
+        for e in &t.extensible {
             out.extend_from_slice(e);
         }
         // The first parameter is a 16.16 number, not a fix_word; the rest are
         // stored the way the file has them (tex.web:11193).
-        if let Some((first, rest)) = self.params.split_first() {
+        if let Some((first, rest)) = t.params.split_first() {
             out.extend_from_slice(&((*first as u32) << 4).to_be_bytes());
             for v in rest {
                 out.extend_from_slice(&(*v as u32).to_be_bytes());
@@ -506,13 +553,13 @@ impl Tfm {
     /// The checksum the font declared, for comparing a TFM with a PL file.
     #[must_use]
     pub fn checksum(&self) -> u32 {
-        self.checksum
+        self.tables.checksum
     }
 
     /// The design size in scaled points.
     #[must_use]
     pub fn design_size(&self) -> i32 {
-        self.design_size
+        self.tables.design_size
     }
 
     /// The size the metrics are currently expressed at.
@@ -525,15 +572,19 @@ impl Tfm {
     /// store_scaled at that size (tex.web:11097).
     #[must_use]
     pub fn at(&self, size: i32) -> Self {
+        if size == self.size {
+            return self.clone();
+        }
         let mut copy = self.clone();
         copy.size = size;
+        copy.scaled = Arc::new(ScaledMetrics::new(&self.tables, size));
         copy
     }
 
     /// The same font scaled by a thousandth ratio, as "scaled n" means.
     #[must_use]
     pub fn scaled(&self, thousandths: i32) -> Self {
-        let size = ((i64::from(self.design_size) * i64::from(thousandths)) / 1000) as i32;
+        let size = ((i64::from(self.tables.design_size) * i64::from(thousandths)) / 1000) as i32;
         self.at(size)
     }
 
@@ -546,7 +597,7 @@ impl Tfm {
         let mut copy = self.clone();
         copy.width_delta = delta;
         if no_lig {
-            for raw in &mut copy.info {
+            for raw in &mut Arc::make_mut(&mut copy.tables).info {
                 if raw[2] & 3 == 1 {
                     raw[2] &= !3;
                 }
@@ -558,25 +609,25 @@ impl Tfm {
     /// The coding scheme, as stored in the header.
     #[must_use]
     pub fn coding_scheme(&self) -> &[u8] {
-        &self.coding_scheme
+        &self.tables.coding_scheme
     }
 
     /// The family name, as stored in the header.
     #[must_use]
     pub fn family(&self) -> &[u8] {
-        &self.family
+        &self.tables.family
     }
 
     /// The first character code that has a metric entry.
     #[must_use]
     pub fn first_char(&self) -> u16 {
-        self.first_char
+        self.tables.first_char
     }
 
     /// The last character code that has a metric entry.
     #[must_use]
     pub fn last_char(&self) -> u16 {
-        self.last_char
+        self.tables.last_char
     }
 
     /// Whether the font has `code`.
@@ -589,21 +640,23 @@ impl Tfm {
     /// real thing for a font's origin entry.
     #[must_use]
     pub fn char_exists(&self, code: u16) -> bool {
-        if code < self.first_char || code > self.last_char {
+        let t = &*self.tables;
+        if code < t.first_char || code > t.last_char {
             return false;
         }
-        self.info
-            .get(usize::from(code - self.first_char))
+        t.info
+            .get(usize::from(code - t.first_char))
             .is_some_and(|raw| raw[0] > 0)
     }
 
     /// The metrics of one character, if the file has an entry for it.
     #[must_use]
     pub fn char_info(&self, code: u16) -> Option<CharInfo> {
-        if code < self.first_char || code > self.last_char {
+        let t = &*self.tables;
+        if code < t.first_char || code > t.last_char {
             return None;
         }
-        let raw = *self.info.get(usize::from(code - self.first_char))?;
+        let raw = *t.info.get(usize::from(code - t.first_char))?;
         let a = usize::from(raw[0]);
         let b = raw[1];
         let c = raw[2];
@@ -615,10 +668,10 @@ impl Tfm {
             _ => Tag::Extensible,
         };
         Some(CharInfo {
-            width: scale(*self.width.get(a)?, self.size).saturating_add(self.width_delta),
-            height: scale(*self.height.get(usize::from(b >> 4))?, self.size),
-            depth: scale(*self.depth.get(usize::from(b & 0x0f))?, self.size),
-            italic: scale(*self.italic.get(usize::from(c >> 2))?, self.size),
+            width: self.scaled.width.get(a)?.saturating_add(self.width_delta),
+            height: *self.scaled.height.get(usize::from(b >> 4))?,
+            depth: *self.scaled.depth.get(usize::from(b & 0x0f))?,
+            italic: *self.scaled.italic.get(usize::from(c >> 2))?,
             tag,
             remainder: d,
         })
@@ -629,10 +682,11 @@ impl Tfm {
     /// the character from the first one, the address from the last.
     #[must_use]
     pub fn boundary(&self) -> Option<(usize, u32)> {
+        let t = &*self.tables;
         // read_font_info keeps the last such entry, so a font that repeats the
         // marker has its program at the final address (tex.web:11178).
-        let bchar = self.lig_kern.first().filter(|i| i.0[0] == 255)?;
-        let label = self
+        let bchar = t.lig_kern.first().filter(|i| i.0[0] == 255)?;
+        let label = t
             .lig_kern
             .iter()
             .rev()
@@ -650,8 +704,9 @@ impl Tfm {
     /// which the loop follows.
     #[must_use]
     pub fn lig_kern_start(&self, code: u16) -> Option<usize> {
-        let at = usize::from(code.checked_sub(self.first_char)?);
-        let raw = self.info.get(at)?;
+        let t = &*self.tables;
+        let at = usize::from(code.checked_sub(t.first_char)?);
+        let raw = t.info.get(at)?;
         if raw[2] & 3 != 1 {
             return None;
         }
@@ -661,39 +716,114 @@ impl Tfm {
     /// One kern of the program, at the size the font is used at.
     #[must_use]
     pub fn kern(&self, i: usize) -> Option<i32> {
-        self.kern.get(i).map(|k| scale(*k, self.size))
+        self.scaled.kern.get(i).copied()
     }
 
     /// The ligature and kern program.
     #[must_use]
     pub fn lig_kern(&self) -> &[LigKern] {
-        &self.lig_kern
+        &self.tables.lig_kern
     }
 
     /// The kern values the program indexes, at the current size.
     #[must_use]
     pub fn kerns(&self) -> Vec<i32> {
-        self.kern.iter().map(|k| scale(*k, self.size)).collect()
+        self.scaled.kern.clone()
     }
 
     /// The extensible recipes, four bytes each.
     #[must_use]
     pub fn extensible(&self) -> &[[u8; 4]] {
-        &self.extensible
+        &self.tables.extensible
     }
 
     /// One font parameter at the current size; the first is the slant.
     #[must_use]
     pub fn param(&self, i: usize) -> Option<i32> {
-        let raw = *self.params.get(i)?;
-        Some(if i == 0 { raw } else { scale(raw, self.size) })
+        self.scaled.params.get(i).copied()
     }
 
     /// All font parameters at the current size, padded to seven.
     #[must_use]
     pub fn params(&self) -> Vec<i32> {
-        (0..self.params.len())
-            .map(|i| self.param(i).unwrap_or(0))
-            .collect()
+        self.scaled.params.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tiny() -> Vec<u8> {
+        let mut b = vec![0u8; 32 * 4];
+        for (i, v) in [32u16, 18, 0, 1, 2, 1, 1, 1, 0, 0, 0, 1].iter().enumerate() {
+            b[i * 2..i * 2 + 2].copy_from_slice(&v.to_be_bytes());
+        }
+        b[28..32].copy_from_slice(&(10u32 << 20).to_be_bytes());
+        b[104..108].copy_from_slice(&0u32.to_be_bytes());
+        b[108..112].copy_from_slice(&0x0008_0000u32.to_be_bytes());
+        b
+    }
+
+    #[test]
+    fn size_and_letterspace_copies_share_metric_tables() {
+        let base = Tfm::parse(&tiny()).expect("valid");
+        let sized = base.at(655360);
+        assert!(Arc::ptr_eq(&base.tables, &sized.tables));
+        assert_eq!(sized.size(), 655360);
+        let spaced = base.letterspaced(100, false);
+        assert!(Arc::ptr_eq(&base.tables, &spaced.tables));
+        assert_ne!(spaced.char_info(1).unwrap().width, base.char_info(1).unwrap().width);
+    }
+
+    #[test]
+    fn no_ligatures_copies_only_the_modified_table() {
+        let base = Tfm::parse(&tiny()).expect("valid");
+        let stripped = base.letterspaced(0, true);
+        assert!(!Arc::ptr_eq(&base.tables, &stripped.tables));
+        assert_eq!(base, Tfm::parse(&tiny()).expect("valid"));
+    }
+}
+
+#[cfg(test)]
+mod scaled_cache_tests {
+    use super::*;
+
+    fn tiny() -> Vec<u8> {
+        let mut b = vec![0u8; 32 * 4];
+        for (i, v) in [32u16, 18, 0, 1, 2, 1, 1, 1, 0, 0, 0, 1].iter().enumerate() {
+            b[i * 2..i * 2 + 2].copy_from_slice(&v.to_be_bytes());
+        }
+        b[28..32].copy_from_slice(&(10u32 << 20).to_be_bytes());
+        b[104..108].copy_from_slice(&0u32.to_be_bytes());
+        b[108..112].copy_from_slice(&0x0008_0000u32.to_be_bytes());
+        b
+    }
+
+    #[test]
+    fn at_shares_scaled_metrics_for_the_same_size() {
+        let base = Tfm::parse(&tiny()).expect("valid");
+        let same = base.at(base.size());
+        assert!(Arc::ptr_eq(&base.tables, &same.tables));
+        assert!(Arc::ptr_eq(&base.scaled, &same.scaled));
+        let larger = base.at(base.size() * 2);
+        assert!(Arc::ptr_eq(&base.tables, &larger.tables));
+        assert!(!Arc::ptr_eq(&base.scaled, &larger.scaled));
+        assert_eq!(larger.char_info(1).unwrap().width, base.char_info(1).unwrap().width * 2);
+        assert_eq!(larger.kern(0), None);
+        assert_eq!(larger.params(), base.params().iter().map(|p| p * 2).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn letterspacing_shares_scaled_metrics_and_applies_delta() {
+        let base = Tfm::parse(&tiny()).expect("valid");
+        let spaced = base.letterspaced(100, false);
+        assert!(Arc::ptr_eq(&base.scaled, &spaced.scaled));
+        assert_eq!(
+            spaced.char_info(1).unwrap().width,
+            base.char_info(1).unwrap().width + 100
+        );
+        let stripped = base.letterspaced(0, true);
+        assert!(Arc::ptr_eq(&base.scaled, &stripped.scaled));
     }
 }

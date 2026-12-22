@@ -46,19 +46,141 @@ enum Step {
     Stop,
     /// A kern of this width between the two characters.
     Kern(i32),
-    /// The left character becomes this one and the right one is consumed;
-    /// the number is how many characters are then passed over.
-    Left(u32, u8),
-    /// The left character becomes this one and the right one is tested again.
-    LeftKeep(u32),
-    /// The right character becomes this one and the left one is tested again;
-    /// the number is how many characters are then passed over.
-    Right(u32, u8),
+    /// A ligature instruction: the new character and the raw op byte.
+    Ligature(u32, u8),
+}
+
+/// A character waiting on the right of the cursor.
+///
+/// A pseudo-ligature is TeX's `new_lig_item`: it stands for a character whose
+/// component list is carried beside it, and `next` is the rest of the stack
+/// when an instruction keeps the following character as well (tex.web:20285).
+enum Right {
+    Char(u32),
+    LigItem {
+        ch: u32,
+        comps: Vec<u8>,
+        next: Option<Box<Right>>,
+    },
+}
+
+impl Right {
+    fn ch(&self) -> u32 {
+        match self {
+            Self::Char(ch) | Self::LigItem { ch, .. } => *ch,
+        }
+    }
 }
 
 /// How many steps one word may take.  A program that rewrites a character to
 /// itself would loop forever; TeX checks for an interrupt instead.
 const BUDGET: u32 = 10_000;
+
+/// The state of one word while `main_lig_loop` runs (tex.web:20230).
+struct Word<'a> {
+    tfm: &'a Tfm,
+    chars: &'a [u32],
+    at: usize,
+    bchar: Option<u32>,
+    out: Vec<Piece>,
+    cur_l: Option<u32>,
+    l_comp: Vec<u8>,
+    lig_stack: Option<Right>,
+    ligature_present: bool,
+    lft_hit: bool,
+    rt_hit: bool,
+}
+
+impl Word<'_> {
+    fn cur_r(&self) -> Option<u32> {
+        match &self.lig_stack {
+            Some(node) => Some(node.ch()),
+            None => self.bchar,
+        }
+    }
+
+    fn lookahead(&mut self) {
+        match self.chars.get(self.at) {
+            Some(&ch) => {
+                self.at += 1;
+                self.lig_stack = Some(Right::Char(ch));
+            }
+            None => self.lig_stack = None,
+        }
+    }
+
+    /// Record that the left or right boundary took part in a ligature
+    /// (tex.web:20291).
+    fn hit(&mut self) {
+        if self.cur_l.is_none() {
+            self.lft_hit = true;
+        } else if self.lig_stack.is_none() {
+            self.rt_hit = true;
+        }
+    }
+
+    /// Finish the current left character (tex.web:20180).
+    ///
+    /// `right_boundary` is true for `wrapup(rt_hit)` and false for
+    /// `wrapup(false)`: only the former lets a right boundary set the last
+    /// subtype bit.
+    fn wrapup(&mut self, right_boundary: bool) {
+        let Some(ch) = self.cur_l else {
+            return;
+        };
+        if !self.ligature_present {
+            emit(&mut self.out, self.tfm, Some(ch), &self.l_comp, 0, false);
+            return;
+        }
+        let mut boundaries = 0;
+        if self.lft_hit {
+            boundaries |= 2;
+            self.lft_hit = false;
+        }
+        if right_boundary && self.rt_hit && self.lig_stack.is_none() {
+            boundaries |= 1;
+            self.rt_hit = false;
+        }
+        emit(
+            &mut self.out,
+            self.tfm,
+            Some(ch),
+            &self.l_comp,
+            boundaries,
+            true,
+        );
+        self.ligature_present = false;
+    }
+
+    /// Advance the cursor past the right character (tex.web:20205).
+    ///
+    /// Returns false at the right boundary: the word is finished.
+    fn promote(&mut self) -> bool {
+        let Some(node) = self.lig_stack.take() else {
+            return false;
+        };
+        match node {
+            Right::Char(ch) => {
+                self.cur_l = Some(ch);
+                self.l_comp = vec![ch as u8];
+                self.ligature_present = false;
+                self.lookahead();
+                true
+            }
+            Right::LigItem { ch, comps, next } => {
+                let had_comps = !comps.is_empty();
+                self.cur_l = Some(ch);
+                self.l_comp = comps;
+                self.ligature_present = true;
+                self.lig_stack = next.map(|node| *node);
+                if self.lig_stack.is_none() && had_comps {
+                    self.lookahead();
+                }
+                true
+            }
+        }
+    }
+}
 
 /// Set a word: the characters in, the nodes they become out.
 ///
@@ -67,9 +189,8 @@ const BUDGET: u32 = 10_000;
 /// the font's boundary character, if it has one.
 #[must_use]
 pub fn set_word(tfm: &Tfm, chars: &[u32], start_at_boundary: bool) -> Vec<Piece> {
-    let mut out = Vec::new();
     let Some(&first) = chars.first() else {
-        return out;
+        return Vec::new();
     };
     let boundary = tfm.boundary();
     let bchar = boundary.map(|(_, ch)| ch);
@@ -77,16 +198,37 @@ pub fn set_word(tfm: &Tfm, chars: &[u32], start_at_boundary: bool) -> Vec<Piece>
 
     // The first character is the left cursor unless the left boundary took
     // its place, in which case it is still waiting to be read.
-    let mut at = if start_at_boundary { 0 } else { 1 };
-    let mut cur_l: Option<u32> = if start_at_boundary { None } else { Some(first) };
-    let mut l_comp: Vec<u8> = if start_at_boundary {
-        Vec::new()
+    let mut word = if start_at_boundary && label.is_some() {
+        Word {
+            tfm,
+            chars,
+            at: 1,
+            bchar,
+            out: Vec::new(),
+            cur_l: None,
+            l_comp: Vec::new(),
+            lig_stack: Some(Right::Char(first)),
+            ligature_present: false,
+            lft_hit: false,
+            rt_hit: false,
+        }
     } else {
-        vec![first as u8]
+        let mut word = Word {
+            tfm,
+            chars,
+            at: 1,
+            bchar,
+            out: Vec::new(),
+            cur_l: Some(first),
+            l_comp: vec![first as u8],
+            lig_stack: None,
+            ligature_present: false,
+            lft_hit: false,
+            rt_hit: false,
+        };
+        word.lookahead();
+        word
     };
-    let mut lft_hit = start_at_boundary;
-    let (mut cur_r, mut at_end) = lookahead(chars, &mut at, bchar);
-    let mut r_comp = components_of(cur_r, at_end);
 
     let mut steps = 0u32;
     loop {
@@ -94,126 +236,119 @@ pub fn set_word(tfm: &Tfm, chars: &[u32], start_at_boundary: bool) -> Vec<Piece>
         if steps > BUDGET {
             break;
         }
-        let start = match cur_l {
+        let start = match word.cur_l {
             None => label,
             Some(ch) => tfm.lig_kern_start(u16::try_from(ch).unwrap_or(u16::MAX)),
         };
-        let step = match (start, cur_r) {
+        let step = match (start, word.cur_r()) {
             // The boundary label is already a program address; a character's
             // remainder is an instruction that may itself be a restart marker.
-            (Some(k), Some(r)) => search(tfm, k, r, cur_l.is_some()),
+            (Some(k), Some(r)) => search(tfm, k, r, word.cur_l.is_some()),
             _ => Step::Stop,
         };
         match step {
             Step::Stop => {
-                emit(&mut out, tfm, cur_l, &l_comp, boundaries(lft_hit, false), false);
-                if at_end {
+                word.wrapup(true);
+                if !word.promote() {
                     break;
                 }
-                cur_l = cur_r;
-                l_comp = std::mem::take(&mut r_comp);
-                lft_hit = false;
-                (cur_r, at_end) = lookahead(chars, &mut at, bchar);
-                r_comp = components_of(cur_r, at_end);
             }
             Step::Kern(width) => {
-                emit(&mut out, tfm, cur_l, &l_comp, boundaries(lft_hit, false), false);
-                out.push(Piece::Kern(width));
-                if at_end {
+                word.hit();
+                word.wrapup(true);
+                word.out.push(Piece::Kern(width));
+                if !word.promote() {
                     break;
                 }
-                cur_l = cur_r;
-                l_comp = std::mem::take(&mut r_comp);
-                lft_hit = false;
-                (cur_r, at_end) = lookahead(chars, &mut at, bchar);
-                r_comp = components_of(cur_r, at_end);
             }
-            Step::Left(ch, pass) => {
-                if at_end {
-                    // The right boundary was consumed too: the ligature is
-                    // the last character of the word (tex.web:20301).
-                    emit(&mut out, tfm, Some(ch), &l_comp, boundaries(lft_hit, true), true);
-                    break;
-                }
-                // The right character becomes part of the ligature -- unless
-                // the left side is the boundary, which is not a component
-                // (\oundary+q -> q' keeps an empty list).
-                if cur_l.is_some() {
-                    l_comp.append(&mut r_comp);
-                }
-                cur_l = Some(ch);
-                if pass > 0 {
-                    // The ligature is packed now, and the characters that
-                    // follow it are passed over (tex.web:20291).
-                    emit(&mut out, tfm, cur_l, &l_comp, boundaries(lft_hit, false), true);
-                    lft_hit = false;
-                    let mut n = pass;
-                    while n > 0 && !at_end {
-                        emit(&mut out, tfm, cur_r, &r_comp, 0, false);
-                        (cur_r, at_end) = lookahead(chars, &mut at, bchar);
-                        r_comp = components_of(cur_r, at_end);
-                        n -= 1;
+            Step::Ligature(rem, op) => {
+                word.hit();
+                match op {
+                    // Current becomes `rem`; the right character survives.
+                    1 | 5 => {
+                        word.cur_l = Some(rem);
+                        word.ligature_present = true;
                     }
-                    if at_end {
+                    // Right becomes `rem`; the old right stays in its
+                    // component list.
+                    2 | 6 => {
+                        let old = word.lig_stack.take();
+                        let next = match old {
+                            None => {
+                                word.bchar = None;
+                                Right::LigItem {
+                                    ch: rem,
+                                    comps: Vec::new(),
+                                    next: None,
+                                }
+                            }
+                            Some(Right::Char(ch)) => Right::LigItem {
+                                ch: rem,
+                                comps: vec![ch as u8],
+                                next: None,
+                            },
+                            Some(Right::LigItem { comps, next, .. }) => Right::LigItem {
+                                ch: rem,
+                                comps,
+                                next,
+                            },
+                        };
+                        word.lig_stack = Some(next);
+                    }
+                    // Insert `rem` before the surviving right character.
+                    3 => {
+                        let old = word.lig_stack.take();
+                        word.lig_stack = Some(Right::LigItem {
+                            ch: rem,
+                            comps: Vec::new(),
+                            next: old.map(Box::new),
+                        });
+                    }
+                    // Pack the current character, then start a new pending
+                    // character from `rem` (tex.web:20296).
+                    7 | 11 => {
+                        word.wrapup(false);
+                        word.cur_l = Some(rem);
+                        word.l_comp.clear();
+                        word.ligature_present = true;
+                    }
+                    // Othercases (`=:`): current and right both become
+                    // components of `rem`.
+                    _ => {
+                        word.cur_l = Some(rem);
+                        word.ligature_present = true;
+                        if word.lig_stack.is_none() {
+                            word.wrapup(true);
+                            break;
+                        }
+                        match word.lig_stack.take() {
+                            Some(Right::Char(ch)) => {
+                                word.l_comp.push(ch as u8);
+                                word.lookahead();
+                            }
+                            Some(Right::LigItem { comps, next, .. }) => {
+                                let had_comps = !comps.is_empty();
+                                word.l_comp.extend(comps);
+                                word.lig_stack = next.map(|node| *node);
+                                if word.lig_stack.is_none() && had_comps {
+                                    word.lookahead();
+                                }
+                            }
+                            None => unreachable!(),
+                        }
+                        continue;
+                    }
+                }
+                if op > 4 && op != 7 {
+                    word.wrapup(true);
+                    if !word.promote() {
                         break;
                     }
-                    cur_l = cur_r;
-                    l_comp = std::mem::take(&mut r_comp);
-                }
-                (cur_r, at_end) = lookahead(chars, &mut at, bchar);
-                r_comp = components_of(cur_r, at_end);
-            }
-            Step::LeftKeep(ch) => cur_l = Some(ch),
-            Step::Right(ch, pass) => {
-                // The right character is replaced, so its components are the
-                // replacement alone.
-                cur_r = Some(ch);
-                r_comp = vec![ch as u8];
-                if pass > 0 {
-                    emit(&mut out, tfm, cur_l, &l_comp, boundaries(lft_hit, false), true);
-                    lft_hit = false;
-                    let mut n = pass;
-                    while n > 0 && !at_end {
-                        emit(&mut out, tfm, cur_r, &r_comp, 0, false);
-                        (cur_r, at_end) = lookahead(chars, &mut at, bchar);
-                        r_comp = components_of(cur_r, at_end);
-                        n -= 1;
-                    }
-                    if at_end {
-                        break;
-                    }
-                    cur_l = cur_r;
-                    l_comp = std::mem::take(&mut r_comp);
                 }
             }
         }
     }
-    out
-}
-
-/// The next character of the word, or the boundary when there is none.
-fn lookahead(chars: &[u32], at: &mut usize, bchar: Option<u32>) -> (Option<u32>, bool) {
-    match chars.get(*at) {
-        Some(&c) => {
-            *at += 1;
-            (Some(c), false)
-        }
-        None => (bchar, true),
-    }
-}
-
-/// The component list of a single right character.
-fn components_of(ch: Option<u32>, at_end: bool) -> Vec<u8> {
-    if at_end {
-        Vec::new()
-    } else {
-        ch.map(|c| vec![c as u8]).unwrap_or_default()
-    }
-}
-
-/// The subtype bits of a ligature node (tex.web:3013).
-fn boundaries(left: bool, right: bool) -> u8 {
-    u8::from(left) * 2 + u8::from(right)
+    word.out
 }
 
 /// Append one character, as a glyph or as a ligature with its components.
@@ -296,22 +431,11 @@ fn search(tfm: &Tfm, k: usize, cur_r: u32, restart: bool) -> Step {
 
 /// What the matching instruction asks for (tex.web:20285).
 fn action(tfm: &Tfm, inst: &LigKern) -> Step {
-    let c = inst.0[2];
-    if c >= 128 {
+    let op = inst.0[2];
+    if op >= 128 {
         return tfm
             .kern(usize::from(inst.remainder()))
             .map_or(Step::Stop, Step::Kern);
     }
-    let ch = u32::from(inst.0[3]);
-    // The op byte is 4a+2b+c: c says whether the right character survives, b
-    // whether the left one does, and a how many characters are passed over.
-    // The component list makes b and c exact; a is the pass-over count.
-    match c & 0x7f {
-        2 | 3 => Step::Right(ch, 0),
-        6 => Step::Right(ch, 1),
-        7 => Step::LeftKeep(ch),
-        5 => Step::Left(ch, 1),
-        11 => Step::Left(ch, 2),
-        _ => Step::Left(ch, 0),
-    }
+    Step::Ligature(u32::from(inst.0[3]), op)
 }
