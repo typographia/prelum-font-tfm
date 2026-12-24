@@ -254,7 +254,9 @@ pub fn set_word(tfm: &Tfm, chars: &[u32], start_at_boundary: bool) -> Vec<Piece>
                 }
             }
             Step::Kern(width) => {
-                word.hit();
+                // tex.web:20296: a kern finishes the character with the
+                // current `rt_hit`; it does not itself count as a boundary
+                // hit (the `hit` is only in the ligature branch).
                 word.wrapup(true);
                 word.out.push(Piece::Kern(width));
                 if !word.promote() {
