@@ -192,9 +192,8 @@ pub fn set_word(tfm: &Tfm, chars: &[u32], start_at_boundary: bool) -> Vec<Piece>
     let Some(&first) = chars.first() else {
         return Vec::new();
     };
-    let boundary = tfm.boundary();
-    let bchar = boundary.map(|(_, ch)| ch);
-    let label = boundary.map(|(i, _)| i);
+    let bchar = tfm.boundary_char();
+    let label = tfm.boundary_label();
 
     // The first character is the left cursor unless the left boundary took
     // its place, in which case it is still waiting to be read.

@@ -677,22 +677,30 @@ impl Tfm {
         })
     }
 
-    /// The font's boundary character and where its ligature program starts
-    /// (tex.web:11211).  Both are read from entries whose skip byte is 255:
-    /// the character from the first one, the address from the last.
+    /// The font's boundary character (`font_bchar`, tex.web:11163): the
+    /// second byte of the first ligature/kern entry, and only when that
+    /// entry's skip byte is 255.  It is the right-boundary lookahead; it
+    /// does not imply a left-boundary program.
     #[must_use]
-    pub fn boundary(&self) -> Option<(usize, u32)> {
+    pub fn boundary_char(&self) -> Option<u32> {
         let t = &*self.tables;
-        // read_font_info keeps the last such entry, so a font that repeats the
-        // marker has its program at the final address (tex.web:11178).
-        let bchar = t.lig_kern.first().filter(|i| i.0[0] == 255)?;
-        let label = t
-            .lig_kern
-            .iter()
-            .rev()
-            .find(|i| i.0[0] == 255)
-            .map(|i| 256 * usize::from(i.0[2]) + usize::from(i.0[3]))?;
-        Some((label, u32::from(bchar.next())))
+        t.lig_kern
+            .first()
+            .filter(|i| i.0[0] == 255)
+            .map(|i| u32::from(i.next()))
+    }
+
+    /// The left-boundary ligature/kern program start (tex.web:11173).
+    /// `bch_label` is assigned after the table loop from the *last* entry's
+    /// skip byte: only a font whose last entry has skip 255 has a left
+    /// boundary program, otherwise `bchar_label` is `non_address`.
+    #[must_use]
+    pub fn boundary_label(&self) -> Option<usize> {
+        let t = &*self.tables;
+        t.lig_kern
+            .last()
+            .filter(|i| i.0[0] == 255)
+            .map(|i| usize::from(i.remainder()))
     }
 
     /// Where a character's ligature/kern program starts, as an index into

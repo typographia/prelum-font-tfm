@@ -32,6 +32,34 @@ fn tiny() -> Vec<u8> {
     b
 }
 
+/// `tiny` with a ligature/kern table inserted before its parameter word.
+fn tiny_with_ligkern(entries: &[[u8; 4]]) -> Vec<u8> {
+    let mut b = tiny();
+    let param = b[124..128].to_vec();
+    b.truncate(124);
+    for entry in entries {
+        b.extend_from_slice(entry);
+    }
+    b.extend_from_slice(&param);
+    put16(&mut b, 0, 32 + entries.len() as u16);
+    put16(&mut b, 16, entries.len() as u16);
+    b
+}
+
+#[test]
+fn boundary_char_is_independent_of_the_left_boundary_program() {
+    // TeX takes bchar from the first entry when its skip byte is 255, but
+    // bch_label only from the last entry's skip byte (tex.web:11163-11173).
+    let tfm = Tfm::parse(&tiny_with_ligkern(&[[255, 23, 0, 0]])).expect("valid TFM");
+    assert_eq!(tfm.boundary_char(), Some(23));
+    assert_eq!(tfm.boundary_label(), Some(0));
+
+    let tfm =
+        Tfm::parse(&tiny_with_ligkern(&[[255, 23, 0, 0], [128, 1, 0, 1]])).expect("valid TFM");
+    assert_eq!(tfm.boundary_char(), Some(23));
+    assert_eq!(tfm.boundary_label(), None);
+}
+
 fn cmr10() -> Option<Vec<u8>> {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../../refs/engines/texlive-source/texk/dvipdfm-x/tests/cmr10.tfm");
