@@ -105,23 +105,24 @@ fn tokens(text: &str) -> Vec<String> {
             None => line,
         };
         for word in line.split_whitespace() {
-            // A bracket glued to a name is still a bracket.
+            // A bracket glued to a name is still a bracket, on either side:
+            // Latin Modern's `.enc` files write `/enclmtexnansi[`.
             let mut rest = word;
-            while let Some(stripped) = rest.strip_prefix('[') {
-                out.push("[".to_string());
+            while let Some(stripped) = rest.strip_prefix(['[', ']']) {
+                out.push(rest[..1].to_string());
                 rest = stripped;
             }
             let mut tail = rest;
-            let mut closes = 0;
-            while let Some(stripped) = tail.strip_suffix(']') {
-                closes += 1;
+            let mut closers = Vec::new();
+            while let Some(stripped) = tail.strip_suffix(['[', ']']) {
+                closers.push(tail[tail.len() - 1..].to_string());
                 tail = stripped;
             }
             if !tail.is_empty() {
                 out.push(tail.to_string());
             }
-            for _ in 0..closes {
-                out.push("]".to_string());
+            for bracket in closers.iter().rev() {
+                out.push(bracket.clone());
             }
         }
     }

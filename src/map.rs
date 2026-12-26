@@ -12,17 +12,21 @@
 //! `sfrm1000.pfb`, and the encoding is `8r.enc` rather than the one the
 //! program carries.
 //!
-//! Only what a reader needs is kept: the file, and the encoding when the
-//! line names one.  The flags are for the PDF driver (font expansion, fake
-//! slanting) and are not read here.
+//! The file and the encoding are what a reader needs; the quoted flags also
+//! carry the PDF driver's fake slant/extend transform, which the writer reads
+//! from [`Entry::slant`]/[`Entry::extend`].
 
 /// One line: the program a TeX font name is drawn from.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Entry {
     /// The program file, as the line writes it (`cmr10.pfb`).
     pub file: String,
     /// The encoding file the line names (`8r.enc`), if it names one.
     pub encoding: Option<String>,
+    /// `SlantFont`'s shear factor (pdfTeX map syntax): 0 when absent.
+    pub slant: f64,
+    /// `ExtendFont`'s horizontal scale: 1 when absent.
+    pub extend: f64,
 }
 
 /// The entries of one or more map files, in the order they were read.
@@ -92,6 +96,9 @@ fn parse_line(line: &str) -> Option<(String, Entry)> {
     let name = tokens.first()?.clone();
     let mut file = None;
     let mut encoding = None;
+    let mut slant = 0.0f64;
+    let mut extend = 1.0f64;
+    parse_transform(&tokens[1..], &mut slant, &mut extend);
     for token in &tokens[1..] {
         let Some(rest) = token.strip_prefix('<') else {
             continue;
@@ -115,8 +122,48 @@ fn parse_line(line: &str) -> Option<(String, Entry)> {
         Entry {
             file: file?,
             encoding,
+            slant,
+            extend,
         },
     ))
+}
+
+/// Read pdfTeX's `SlantFont`/`ExtendFont` flags from a map line's quoted
+/// fields (pdftexdir/mapfile.c).  The value may be a separate word
+/// (`.167 SlantFont`) or attached to the keyword (`0.5ExtendFont`); a bare
+/// keyword takes the previous value.  Other quoted flags are ignored.
+fn parse_transform(tokens: &[String], slant: &mut f64, extend: &mut f64) {
+    let mut words: Vec<String> = Vec::new();
+    for token in tokens {
+        if token.starts_with('<') {
+            continue;
+        }
+        words.extend(token.split_whitespace().map(str::to_string));
+    }
+    for at in 0..words.len() {
+        let word = &words[at];
+        let (name, attached) = if let Some(value) = word.strip_suffix("SlantFont") {
+            ("slant", Some(value))
+        } else if let Some(value) = word.strip_suffix("ExtendFont") {
+            ("extend", Some(value))
+        } else {
+            continue;
+        };
+        let value = match attached {
+            Some(value) if !value.is_empty() => value.parse::<f64>().ok(),
+            _ => at
+                .checked_sub(1)
+                .and_then(|previous| words[previous].parse::<f64>().ok()),
+        };
+        let Some(value) = value else {
+            continue;
+        };
+        if name == "slant" {
+            *slant = value;
+        } else {
+            *extend = value;
+        }
+    }
 }
 
 /// The whitespace-separated words of a line, with quoted strings kept whole.
@@ -151,6 +198,8 @@ mod tests {
         assert_eq!(name, "cmr10");
         assert_eq!(entry.file, "cmr10.pfb");
         assert_eq!(entry.encoding, None);
+        assert_eq!(entry.slant, 0.0);
+        assert_eq!(entry.extend, 1.0);
     }
 
     #[test]
@@ -167,6 +216,22 @@ mod tests {
     fn a_double_angle_means_the_programs_own_encoding() {
         let (_, entry) = parse_line("cmr10 CMR10 <<cmr10.pfb").expect("a line");
         assert_eq!(entry.encoding, None);
+    }
+
+    #[test]
+    fn a_line_reads_slant_and_extend_flags() {
+        let (_, entry) = parse_line(r#"cmr10 CMR10 ".167 SlantFont" <cmr10.pfb"#)
+            .expect("a line");
+        assert!((entry.slant - 0.167).abs() < 1e-9);
+        assert_eq!(entry.extend, 1.0);
+        let (_, entry) = parse_line(r#"cmr7 CMR10 "0.5ExtendFont" <cmr10.pfb"#)
+            .expect("a line");
+        assert!((entry.extend - 0.5).abs() < 1e-9);
+        let (_, entry) =
+            parse_line(r#"cmr8 CMR10 " -.1 SlantFont 1.2 ExtendFont " <cmr10.pfb"#)
+                .expect("a line");
+        assert!((entry.slant + 0.1).abs() < 1e-9);
+        assert!((entry.extend - 1.2).abs() < 1e-9);
     }
 
     #[test]
