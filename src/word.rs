@@ -440,3 +440,14 @@ fn action(tfm: &Tfm, inst: &LigKern) -> Step {
     }
     Step::Ligature(u32::from(inst.0[3]), op)
 }
+/// The standard TFM kern between two characters, ignoring ligatures.
+///
+/// LuaTeX's ghost glyphs use this during inter-glyph kerning
+/// (`raw_get_kern`, font/texfont.c).
+pub fn kern_pair(tfm: &Tfm, left: u16, right: u16) -> Option<i32> {
+    let k = tfm.lig_kern_start(left)?;
+    match search(tfm, k, u32::from(right), true) {
+        Step::Kern(width) => Some(width),
+        _ => None,
+    }
+}
